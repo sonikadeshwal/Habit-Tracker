@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import {
   Plus,
   CheckCircle2,
@@ -28,6 +28,7 @@ import { HistoryView } from './HistoryView';
 import { Challenges } from './Challenges';
 import { SuggestedHabits, Onboarding } from './Onboarding';
 import { Profile } from './Profile';
+import { SuggestionsPanel } from './SuggestionsPanel'; // ← NEW
 
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme } from '../contexts/ThemeContext';
@@ -43,6 +44,23 @@ const getCategories = (habit: { category?: string[] | null }): string[] => {
   }
   return ['General'];
 };
+
+// ── NEW: compute 7-day and 30-day completion rates using isCompleted ──────────
+function getCompletionRate(
+  habitId: string,
+  days: number,
+  isCompleted: (id: string, date: string) => boolean
+): number {
+  let completed = 0;
+  const today = new Date();
+  for (let i = 0; i < days; i++) {
+    const d = new Date(today);
+    d.setDate(today.getDate() - i);
+    const dateStr = d.toISOString().split('T')[0];
+    if (isCompleted(habitId, dateStr)) completed++;
+  }
+  return completed / days;
+}
 
 export function Dashboard() {
   const { habits, loading, toggleCompletion, isCompleted, getStreak, deleteHabit } = useHabits();
@@ -113,7 +131,6 @@ export function Dashboard() {
     return getCategories(habit).includes(filterCategory);
   });
 
-  // Use activeHabitsToday (unfiltered) for milestone calculations
   const totalActiveForMilestone = activeHabitsToday.length;
   const completedTodayForMilestone = activeHabitsToday.filter((h) =>
     isCompleted(h.id, today)
@@ -123,10 +140,113 @@ export function Dashboard() {
       ? (completedTodayForMilestone / totalActiveForMilestone) * 100
       : 0;
 
-  // Use filteredHabitsToday for display stats
   const completedToday = filteredHabitsToday.filter((h) => isCompleted(h.id, today)).length;
   const totalActive = filteredHabitsToday.length;
   const reminderCount = habits.filter((h) => h.reminders_enabled && h.reminder_time).length;
+
+  // ── NEW: build suggestions ────────────────────────────────────────────────
+  const suggestions = useMemo(() => {
+    if (habits.length === 0) return [];
+
+    const result: Array<{
+      habitId: string | null;
+      habitName?: string;
+      emoji?: string;
+      type: string;
+      priority: 'high' | 'medium' | 'low';
+      message: string;
+      tip: string;
+    }> = [];
+
+    const priorityOrder = { high: 0, medium: 1, low: 2 };
+
+    for (const habit of habits) {
+      const streak = getStreak(habit.id);
+      const rate7 = getCompletionRate(habit.id, 7, isCompleted);
+      const rate30 = getCompletionRate(habit.id, 30, isCompleted);
+      const missed7 = Math.round((1 - rate7) * 7);
+
+      // 🔥 Streak milestone
+      if (streak > 0 && [3, 7, 14, 21, 30, 60, 100].includes(streak)) {
+        result.push({
+          habitId: habit.id,
+          habitName: habit.name,
+          emoji: habit.icon,
+          type: 'streak',
+          priority: streak >= 21 ? 'high' : 'medium',
+          message: `${streak}-day streak on "${habit.name}"! 🔥`,
+          tip:
+            streak >= 21
+              ? "You're past the 21-day mark — this habit is becoming automatic. Keep it locked in!"
+              : "You're building momentum. Missing now would reset your streak, so stay consistent today.",
+        });
+      }
+
+      // 📉 Was consistent last month, slipping this week
+      if (rate30 >= 0.7 && rate7 < 0.5) {
+        result.push({
+          habitId: habit.id,
+          habitName: habit.name,
+          emoji: habit.icon,
+          type: 'relapse',
+          priority: 'high',
+          message: `"${habit.name}" is slipping this week`,
+          tip: `You had ${Math.round(rate30 * 100)}% consistency last month but only ${Math.round(rate7 * 100)}% this week. Try anchoring this habit to a fixed daily trigger (e.g. right after breakfast).`,
+        });
+      }
+
+      // ✅ High consistency
+      if (rate30 >= 0.9) {
+        result.push({
+          habitId: habit.id,
+          habitName: habit.name,
+          emoji: habit.icon,
+          type: 'consistency',
+          priority: 'low',
+          message: `"${habit.name}" — ${Math.round(rate30 * 100)}% consistency over 30 days`,
+          tip: 'Excellent! Consider leveling up: increase duration, add a related habit, or help someone else start this habit.',
+        });
+      }
+
+      // ⚠️ Missed 3+ days this week with no streak
+      if (missed7 >= 3 && streak === 0) {
+        result.push({
+          habitId: habit.id,
+          habitName: habit.name,
+          emoji: habit.icon,
+          type: 'relapse',
+          priority: 'high',
+          message: `"${habit.name}" missed ${missed7} days this week`,
+          tip: "Don't break the chain twice. Even a 2-minute version of this habit today counts as a win. Start small to restart momentum.",
+        });
+      }
+    }
+
+    // 🌍 Global: too many habits, low overall rate
+    if (habits.length > 3) {
+      const avgRate7 = habits.reduce((s, h) => s + getCompletionRate(h.id, 7, isCompleted), 0) / habits.length;
+      if (avgRate7 < 0.4) {
+        result.push({
+          habitId: null,
+          type: 'global',
+          priority: 'high',
+          message: 'You may be tracking too many habits at once',
+          tip: 'Research shows focusing on 1–3 habits at a time leads to much better long-term success. Consider pausing lower-priority habits and building on 2–3 strong ones first.',
+        });
+      } else if (avgRate7 >= 0.85) {
+        result.push({
+          habitId: null,
+          type: 'global',
+          priority: 'low',
+          message: "You're crushing it across the board! 🏆",
+          tip: `Overall ${Math.round(avgRate7 * 100)}% completion this week. You're in the top tier of habit consistency. Feel free to add a new challenge habit.`,
+        });
+      }
+    }
+
+    return result.sort((a, b) => priorityOrder[a.priority] - priorityOrder[b.priority]);
+  }, [habits, getStreak, isCompleted]);
+  // ─────────────────────────────────────────────────────────────────────────
 
   useEffect(() => {
     if (totalActiveForMilestone === 0) {
@@ -136,7 +256,6 @@ export function Dashboard() {
       return;
     }
 
-    // Reset milestones if progress drops below their thresholds
     if (milestonePercentage < 50) {
       setHalfwayShown(false);
       setAlmostDoneShown(false);
@@ -144,7 +263,6 @@ export function Dashboard() {
       setAlmostDoneShown(false);
     }
 
-    // Trigger 70% milestone first (higher priority)
     if (milestonePercentage >= 70 && !almostDoneShown) {
       setPopupMessage("You're almost done, keep going!");
       setShowPopup(true);
@@ -332,6 +450,9 @@ export function Dashboard() {
               >
                 {completedToday} of {totalActive} habits completed today
               </div>
+
+              {/* ── NEW: Personalized Suggestions Panel ── */}
+              <SuggestionsPanel suggestions={suggestions} />
 
               <div className="flex justify-between items-center mb-6">
                 <h2 className="text-2xl font-bold text-gray-900 dark:text-white">
@@ -590,8 +711,6 @@ export function Dashboard() {
         {showPopup && (
           <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
             <div className="relative max-w-sm w-full rounded-2xl overflow-hidden shadow-2xl bg-gradient-to-br from-blue-500 via-indigo-500 to-purple-600 text-white">
-
-              {/* Close X */}
               <button
                 onClick={() => setShowPopup(false)}
                 className="absolute top-3 right-3 text-white/70 hover:text-white transition-colors"
@@ -599,55 +718,39 @@ export function Dashboard() {
               >
                 <X className="w-5 h-5" />
               </button>
-
-              {/* Body */}
               <div className="px-8 py-10 text-center">
-
-                {/* Icon */}
                 <div className="mx-auto mb-4 w-16 h-16 rounded-full bg-white/20 flex items-center justify-center">
                   <span className="text-4xl">
                     {milestonePercentage >= 70 ? '🔥' : '⚡'}
                   </span>
                 </div>
-
-                {/* Title */}
                 <h3 className="text-2xl font-bold mb-2 tracking-tight">
                   Great Progress 🎉
                 </h3>
-
-                {/* Message */}
                 <p className="text-base text-white/90 leading-relaxed mb-6">
                   {milestonePercentage >= 70
                     ? "You're almost done! Just a little more — finish strong today 💪"
                     : "You're halfway there! Keep going, you're doing great 🚀"}
                 </p>
-
-                {/* Progress bar */}
                 <div className="mb-3 bg-white/20 rounded-full h-2.5 overflow-hidden">
                   <div
                     className="h-full rounded-full bg-white transition-all duration-500"
                     style={{ width: `${Math.round(milestonePercentage)}%` }}
                   />
                 </div>
-
-                {/* Progress label */}
                 <p className="text-sm text-white/75 mb-6">
                   {Math.round(milestonePercentage)}% of today's habits completed
                 </p>
-
-                {/* CTA Button */}
                 <button
                   onClick={() => setShowPopup(false)}
                   className="w-full py-3 rounded-xl bg-white text-blue-600 font-semibold text-sm hover:bg-white/90 active:scale-95 transition-all duration-150 shadow-md"
                 >
                   Keep going →
                 </button>
-
               </div>
             </div>
           </div>
         )}
-
       </div>
     </div>
   );
